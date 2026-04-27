@@ -7,6 +7,8 @@ const ACTION_COOLDOWN_MS = 700;
 const RAIN_DURATION_MS = 3000;
 const FLOWER_GROW_DURATION_MS = 5000;
 const RAIN_TRIGGER_COOLDOWN_MS = 1400;
+const UI_FONT_FAMILY = "RobotoSlab";
+const UI_FONT_PATH = "./RobotoSlab-VariableFont_wght.ttf";
 
 // Persistent global state
 let sharedResources = 0;
@@ -30,6 +32,7 @@ let splashRipples = [];
 let lastFlowerId = 0;
 let appSketch = null;
 let appCanvas = null;
+let uiCanvasFont = null;
 let menuTitleAnim = null;
 let menuTitleReady = false;
 
@@ -38,6 +41,12 @@ let pixiApp = null;
 let pixiParticles = [];
 let pixiContainer = null;
 let pixiUpdateAttached = false;
+let laughMicActiveUntil = 0;
+let laughMicWaveLevel = 0;
+let laughMicWaveTarget = 0;
+let cryMicActiveUntil = 0;
+let cryMicWaveLevel = 0;
+let cryMicWaveTarget = 0;
 
 const viewStateToId = {
   menu: "main-menu",
@@ -59,6 +68,7 @@ function normalizeViewName(viewName) {
 }
 
 function applyViewVisibility(viewState) {
+  document.body.setAttribute("data-current-view", viewState);
   Object.entries(viewStateToId).forEach(([state, id]) => {
     const el = document.getElementById(id);
     if (!el) return;
@@ -70,10 +80,22 @@ function applyViewVisibility(viewState) {
       el.style.display = "none";
     }
   });
+
+  const resourceDisplay = document.getElementById("resource-display");
+  if (resourceDisplay) {
+    resourceDisplay.style.display = viewState === "menu" ? "none" : "block";
+  }
 }
 
 function updateResourceDisplay() {
-  document.getElementById("resource-display").textContent = `Resources: ${sharedResources}`;
+  const meter = document.getElementById("resource-display");
+  const fill = document.getElementById("energy-fill");
+  if (!meter || !fill) return;
+  const normalized = Math.max(0, Math.min(10, sharedResources));
+  const percent = (normalized / 10) * 100;
+  fill.style.width = `${percent}%`;
+  const track = meter.querySelector(".energy-track");
+  if (track) track.setAttribute("aria-valuenow", String(normalized));
 }
 
 function updateStatusTexts() {
@@ -83,8 +105,43 @@ function updateStatusTexts() {
 
   document.getElementById("laugh-status").textContent =
     `${modelState} | Detect 'laugh' > ${CONFIDENCE_THRESHOLD.toFixed(2)} (${STABLE_FRAMES_REQUIRED} frames) | Last: ${predLabel} (${predConf})`;
-  document.getElementById("cry-status").textContent =
-    `${modelState} | Rain: crying > 0.70 (instant + cooldown) | Bloom costs 1 resource | Last: ${predLabel} (${predConf})`;
+  document.getElementById("cry-status").textContent = "";
+}
+
+function updateMicIndicator(indicatorId, isListening) {
+  const micEl = document.getElementById(indicatorId);
+  if (!micEl) return;
+  micEl.classList.toggle("is-listening", isListening);
+}
+
+function updateMicWaves(indicatorId, level) {
+  const micEl = document.getElementById(indicatorId);
+  if (!micEl) return;
+  const bars = micEl.querySelectorAll(".cry-mic-wave-bar");
+  if (!bars.length) return;
+
+  const now = performance.now() * 0.01;
+  bars.forEach((bar, index) => {
+    const phase = now + index * 0.9;
+    const ripple = (Math.sin(phase) + 1) * 0.5;
+    const base = 0.35 + ripple * 0.5;
+    const amp = 0.2 + level * 1.25;
+    const scaleY = Math.max(0.25, Math.min(1.75, base * amp));
+    const opacity = Math.max(0.28, Math.min(1, 0.35 + level * 0.65));
+    bar.style.transform = `scaleY(${scaleY.toFixed(3)})`;
+    bar.style.opacity = opacity.toFixed(3);
+  });
+}
+
+function playMenuTitleHandwrite() {
+  const titleHost = document.getElementById("emotigarden-title");
+  if (!titleHost || currentView !== "menu") return;
+  const svg = titleHost.querySelector(".title-handwrite-svg");
+  if (!svg) return;
+  svg.classList.remove("title-handwrite-play");
+  // Force reflow so CSS animation can restart each time menu opens.
+  void svg.getBoundingClientRect();
+  svg.classList.add("title-handwrite-play");
 }
 
 function normalizeLabel(label) {
@@ -99,8 +156,30 @@ function initClassifierOnce() {
   if (window.location.protocol === "file:") {
     const message = "Please run via http://localhost (not file://) to enable microphone/audio model.";
     document.getElementById("laugh-status").textContent = message;
-    document.getElementById("cry-status").textContent = message;
+    document.getElementById("cry-status").textContent = "";
     return Promise.reject(new Error("Audio worklet is blocked under file:// protocol."));
+  }
+
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let hasAudioWorklet = false;
+  if (AudioCtx) {
+    try {
+      const testCtx = new AudioCtx();
+      hasAudioWorklet =
+        !!testCtx.audioWorklet &&
+        typeof testCtx.audioWorklet.addModule === "function";
+      if (typeof testCtx.close === "function") testCtx.close();
+    } catch (_error) {
+      hasAudioWorklet = false;
+    }
+  }
+
+  if (!hasAudioWorklet) {
+    const message =
+      "Audio model is unavailable in this browser/context. Try latest Chrome/Edge, allow microphone, and open via http://localhost.";
+    document.getElementById("laugh-status").textContent = message;
+    document.getElementById("cry-status").textContent = "";
+    return Promise.reject(new Error("AudioWorklet API is unavailable in this browser."));
   }
 
   classifierInitPromise = new Promise((resolve, reject) => {
@@ -129,8 +208,7 @@ function initClassifierOnce() {
     console.error("Classifier init failed:", error);
     document.getElementById("laugh-status").textContent =
       "Microphone permission needed. Click module again after allowing mic.";
-    document.getElementById("cry-status").textContent =
-      "Microphone permission needed. Click module again after allowing mic.";
+    document.getElementById("cry-status").textContent = "";
     throw error;
   });
 
@@ -166,7 +244,25 @@ function handleClassification(error, results) {
 
   if (currentView === "laughing") {
     const matched = label.includes("laugh") && confidence > CONFIDENCE_THRESHOLD;
+    const soundDetected = !label.includes("background") && confidence > 0.45;
+    const nonBackground = results
+      .map((r) => ({
+        label: normalizeLabel(r.label),
+        confidence: Number(r.confidence || 0),
+      }))
+      .filter((r) => !r.label.includes("background"));
+    const strongest = nonBackground.reduce(
+      (maxVal, r) => Math.max(maxVal, r.confidence),
+      0
+    );
+    laughMicWaveTarget = Math.max(0, Math.min(1, strongest));
     laughStableFrames = matched ? laughStableFrames + 1 : 0;
+    if (soundDetected) {
+      laughMicActiveUntil = Date.now() + 450;
+      updateMicIndicator("laugh-mic-indicator", true);
+    } else if (Date.now() > laughMicActiveUntil) {
+      updateMicIndicator("laugh-mic-indicator", false);
+    }
 
     if (
       matched &&
@@ -181,11 +277,31 @@ function handleClassification(error, results) {
     }
   } else {
     laughStableFrames = 0;
+    updateMicIndicator("laugh-mic-indicator", false);
+    laughMicWaveTarget = 0;
   }
 
   if (currentView === "crying") {
     const matched = label.includes("crying") && confidence > CRYING_RAIN_THRESHOLD;
+    const soundDetected = !label.includes("background") && confidence > 0.45;
+    const nonBackground = results
+      .map((r) => ({
+        label: normalizeLabel(r.label),
+        confidence: Number(r.confidence || 0),
+      }))
+      .filter((r) => !r.label.includes("background"));
+    const strongest = nonBackground.reduce(
+      (maxVal, r) => Math.max(maxVal, r.confidence),
+      0
+    );
+    cryMicWaveTarget = Math.max(0, Math.min(1, strongest));
     cryingStableFrames = matched ? cryingStableFrames + 1 : 0;
+    if (soundDetected) {
+      cryMicActiveUntil = Date.now() + 450;
+      updateMicIndicator("cry-mic-indicator", true);
+    } else if (Date.now() > cryMicActiveUntil) {
+      updateMicIndicator("cry-mic-indicator", false);
+    }
 
     if (matched && Date.now() - lastRainTriggerAt > RAIN_TRIGGER_COOLDOWN_MS) {
       const canBloom = sharedResources > 0;
@@ -208,19 +324,47 @@ function handleClassification(error, results) {
     }
   } else {
     cryingStableFrames = 0;
+    updateMicIndicator("cry-mic-indicator", false);
+    cryMicWaveTarget = 0;
   }
 }
 
 function growFlower(groundYRatio = 0.86) {
+  const flowerPalette = [
+    [122, 91, 255],   // violet
+    [255, 168, 122],  // peach
+    [255, 182, 193],  // light pink
+    [255, 230, 160],  // light yellow
+    [255, 211, 229],  // pastel pink
+    [255, 244, 179],  // pastel yellow
+    [112, 208, 151],  // mint green
+    [108, 182, 255],  // sky blue
+    [210, 128, 255],  // lavender
+  ];
+  let color = flowerPalette[Math.floor(Math.random() * flowerPalette.length)];
+  const recentColors = bloomingFlowers
+    .slice(-2)
+    .map((f) => (Array.isArray(f.color) ? f.color.join(",") : ""));
+  let guard = 0;
+  while (
+    recentColors.length === 2 &&
+    recentColors[0] === recentColors[1] &&
+    recentColors[0] === color.join(",") &&
+    guard < 10
+  ) {
+    color = flowerPalette[Math.floor(Math.random() * flowerPalette.length)];
+    guard += 1;
+  }
+
   lastFlowerId += 1;
   bloomingFlowers.push({
     id: lastFlowerId,
     x: Math.random() * 0.72 + 0.14,
     y: groundYRatio,
-    size: Math.random() * 12 + 16,
+    size: Math.random() * 18 + 24,
     createdAt: Date.now(),
     growDuration: FLOWER_GROW_DURATION_MS,
-    color: Math.random() > 0.5 ? [122, 91, 255] : [255, 168, 122],
+    color,
   });
 }
 
@@ -234,88 +378,29 @@ function triggerRainAndFlowerCycle(canBloom = true) {
   });
 }
 
+function drawCanvasUiText(p, text, x, y, size, color = "rgba(30, 58, 138, 0.9)", align = "center") {
+  const ctx = p.drawingContext;
+  ctx.save();
+  ctx.font = `700 ${size}px "${UI_FONT_FAMILY}", "Times New Roman", serif`;
+  ctx.fillStyle = color;
+  ctx.textAlign = align;
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
 function initEmotigardenTitle() {
   if (menuTitleReady) return;
   const host = document.getElementById("emotigarden-title");
-  if (!host || !window.opentype || !window.Vivus) return;
-
-  const fontPath = "./PlaywriteDESAS-VariableFont_wght.ttf";
-  window.opentype.load(fontPath, (error, font) => {
-    if (error || !font || menuTitleReady) {
-      if (error) console.error("Failed to load TTF for Emotigarden title:", error);
-      return;
-    }
-
-    const text = "Emogarden";
-    const fontSize = 30;
-    const fullPath = font.getPath(text, 0, fontSize, fontSize);
-    const bbox = fullPath.getBoundingBox();
-    const padding = 36;
-    const width = Math.max(20, bbox.x2 - bbox.x1 + padding * 2);
-    const height = Math.max(20, bbox.y2 - bbox.y1 + padding * 2);
-
-    const svgNs = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(svgNs, "svg");
-    svg.setAttribute("id", "emotigarden-svg");
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
-
-    const baseTransform = `translate(${padding - bbox.x1}, ${padding - bbox.y1})`;
-
-    const fillPath = document.createElementNS(svgNs, "path");
-    fillPath.setAttribute("d", fullPath.toPathData(3));
-    fillPath.setAttribute("transform", baseTransform);
-    fillPath.setAttribute("class", "title-fill-path");
-    svg.appendChild(fillPath);
-
-    const animPaths = [];
-    const glyphs = font.stringToGlyphs(text);
-    let cursorX = 0;
-
-    for (let i = 0; i < glyphs.length; i++) {
-      const glyph = glyphs[i];
-      if (!glyph || glyph.unicode === 32) {
-        cursorX += (glyph?.advanceWidth || font.unitsPerEm * 0.35) * (fontSize / font.unitsPerEm);
-        continue;
-      }
-
-      const glyphPath = glyph.getPath(cursorX, fontSize, fontSize);
-      const animPath = document.createElementNS(svgNs, "path");
-      animPath.setAttribute("d", glyphPath.toPathData(3));
-      animPath.setAttribute("transform", baseTransform);
-      animPath.setAttribute("class", "title-anim-path");
-      svg.appendChild(animPath);
-      animPaths.push(animPath);
-
-      const nextGlyph = glyphs[i + 1];
-      const kerning = nextGlyph ? font.getKerningValue(glyph, nextGlyph) : 0;
-      cursorX += (glyph.advanceWidth + kerning) * (fontSize / font.unitsPerEm);
-    }
-
-    host.innerHTML = "";
-    host.appendChild(svg);
-
-    menuTitleAnim = new window.Vivus(
-      svg,
-      {
-        type: "oneByOne",
-        duration: 1000,
-        start: "manual",
-      },
-      () => {
-        fillPath.style.opacity = "1";
-        animPaths.forEach((p) => {
-          p.style.opacity = "0";
-        });
-      }
-    );
-    fillPath.style.opacity = "0.22";
-    animPaths.forEach((p) => {
-      p.style.opacity = "0.98";
-    });
-    menuTitleAnim.stop().reset().play(1);
-    menuTitleReady = true;
-  });
+  if (!host) return;
+  host.innerHTML = `
+    <svg class="title-handwrite-svg" viewBox="0 0 960 220" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+      <text class="title-handwrite-fill" x="50%" y="58%" text-anchor="middle" dominant-baseline="middle">Emogarden</text>
+      <text class="title-handwrite-stroke" x="50%" y="58%" text-anchor="middle" dominant-baseline="middle">Emogarden</text>
+    </svg>
+  `;
+  menuTitleReady = true;
+  playMenuTitleHandwrite();
 }
 
 function setupMainCanvas() {
@@ -328,6 +413,15 @@ function setupMainCanvas() {
       const h = host?.clientHeight || 200;
       appCanvas = p.createCanvas(w, h);
       appCanvas.parent(host);
+      p.loadFont(
+        UI_FONT_PATH,
+        (loadedFont) => {
+          uiCanvasFont = loadedFont;
+        },
+        (error) => {
+          console.warn("Failed to load UI canvas font:", error);
+        }
+      );
       p.noStroke();
       p.textAlign(p.CENTER, p.CENTER);
     };
@@ -349,16 +443,18 @@ function setupMainCanvas() {
 }
 
 function drawLaughingView(p) {
-  p.background(241, 248, 255, 230);
+  laughMicWaveLevel += (laughMicWaveTarget - laughMicWaveLevel) * 0.2;
+  updateMicWaves("laugh-mic-indicator", laughMicWaveLevel);
+  p.background(255, 247, 236, 235);
   resourceCount = Math.max(resourceCount, sharedResources);
 
   const cloudX = p.width * 0.5;
   const cloudY = p.height * 0.46;
-  const cloudScale = Math.min(1.4, 0.9 + resourceCount * 0.03);
-  const toneT = p.constrain(resourceCount / 24, 0, 1);
+  const cloudScale = Math.min(2.15, 0.9 + resourceCount * 0.085);
+  const toneT = p.constrain(resourceCount / 10, 0, 1);
 
   const cWhite = p.color(255, 255, 255, 230);
-  const cDark = p.color(58, 67, 86, 235);
+  const cDark = p.color(34, 42, 64, 240);
   const cloudColor = p.lerpColor(cWhite, cDark, toneT);
 
   p.noStroke();
@@ -381,23 +477,15 @@ function drawLaughingView(p) {
     p.circle(px, py, 3.2 + (i % 3));
   }
 
-  p.fill(33, 52, 91, 210);
-  p.textSize(22);
-  p.text("Capture Joy -> Charge The Cloud", p.width * 0.5, p.height * 0.16);
-  p.textSize(18);
-  p.textAlign(p.RIGHT, p.TOP);
-  p.text(`Resource: ${resourceCount}`, p.width - 24, 18);
-  p.textAlign(p.CENTER, p.CENTER);
 }
 
 function drawCryingView(p) {
   const groundY = p.height * 0.86;
   const now = Date.now();
+  cryMicWaveLevel += (cryMicWaveTarget - cryMicWaveLevel) * 0.2;
+  updateMicWaves("cry-mic-indicator", cryMicWaveLevel);
 
   p.background(237, 245, 255, 235);
-  p.fill(30, 64, 175, 210);
-  p.textSize(22);
-  p.text("Crying -> Gentle Rain -> Bloom", p.width * 0.5, p.height * 0.12);
 
   // Draw ground area.
   p.noStroke();
@@ -420,7 +508,10 @@ function drawCryingView(p) {
       }
     } else if (!evt.flowerSpawned) {
       if (evt.canBloom) {
-        growFlower(groundY / p.height);
+        const clusterCount = 1 + Math.floor(Math.random() * 3); // 1~3 flowers
+        for (let i = 0; i < clusterCount; i++) {
+          growFlower(groundY / p.height);
+        }
       }
       evt.flowerSpawned = true;
     }
@@ -677,21 +768,30 @@ async function changeView(viewName) {
 
   if (target === "menu") {
     startPixiMenuEffect();
-    if (menuTitleAnim) {
-      const titleHost = document.getElementById("emotigarden-title");
-      const fillPath = titleHost?.querySelector(".title-fill-path");
-      const animPaths = titleHost?.querySelectorAll(".title-anim-path");
-      if (fillPath) fillPath.style.opacity = "0.22";
-      if (animPaths?.length) {
-        animPaths.forEach((p) => {
-          p.style.opacity = "0.98";
-        });
-      }
-      menuTitleAnim.stop().reset().play();
-    }
+    playMenuTitleHandwrite();
+    laughMicWaveTarget = 0;
+    laughMicWaveLevel = 0;
+    updateMicWaves("laugh-mic-indicator", 0);
+    updateMicIndicator("laugh-mic-indicator", false);
+    cryMicWaveTarget = 0;
+    cryMicWaveLevel = 0;
+    updateMicWaves("cry-mic-indicator", 0);
+    updateMicIndicator("cry-mic-indicator", false);
   } else {
     stopPixiMenuEffect();
     resizeAndAttachCanvas();
+    if (target !== "crying") {
+      updateMicIndicator("cry-mic-indicator", false);
+      cryMicWaveTarget = 0;
+      cryMicWaveLevel = 0;
+      updateMicWaves("cry-mic-indicator", 0);
+    }
+    if (target !== "laughing") {
+      updateMicIndicator("laugh-mic-indicator", false);
+      laughMicWaveTarget = 0;
+      laughMicWaveLevel = 0;
+      updateMicWaves("laugh-mic-indicator", 0);
+    }
     if (target === "laughing") {
       resourceCount = Math.max(resourceCount, sharedResources);
     }
