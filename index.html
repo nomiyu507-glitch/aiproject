@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Healing Interactive System</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div id="resource-display" class="resource-pill">Resources: 0</div>
+
+    <main id="app">
+      <section id="main-menu" class="view active">
+        <div id="emotigarden-title" class="menu-title-overlay" aria-hidden="true"></div>
+        <div class="menu-grid">
+          <button class="menu-item" onclick="changeView('laughing')" aria-label="进入 Laughing Healing">
+            <img src="./laugh.png" alt="Laughing healing entrance" />
+            <span>Capturing Joy</span>
+          </button>
+          <button class="menu-item" onclick="changeView('crying')" aria-label="进入 Crying Healing">
+            <img src="./cry.png" alt="Crying healing entrance" />
+            <span>Settling Sorrow</span>
+          </button>
+        </div>
+      </section>
+
+      <section id="laughing-view" class="view">
+        <div class="module-shell">
+          <div class="module-topbar">
+            <h2 class="module-title">Laughing Healing</h2>
+            <div class="module-actions">
+              <button class="nav-btn" onclick="changeView('main-menu')">Back To Menu</button>
+            </div>
+          </div>
+          <div id="laugh-status" class="status">Waiting for sound model...</div>
+          <div id="laugh-canvas-container" class="canvas-host"></div>
+        </div>
+      </section>
+
+      <section id="crying-view" class="view">
+        <div class="module-shell">
+          <div class="module-topbar">
+            <h2 class="module-title">Crying Healing</h2>
+            <div class="module-actions">
+              <button class="nav-btn" onclick="changeView('main-menu')">Back To Menu</button>
+            </div>
+          </div>
+          <div id="cry-status" class="status">Waiting for sound model...</div>
+          <div id="cry-canvas-container" class="canvas-host"></div>
+        </div>
+      </section>
+    </main>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.3/p5.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.3/addons/p5.sound.min.js"></script>
+    <script src="https://unpkg.com/ml5@0.12.2/dist/ml5.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/pixi.js@7.4.3/dist/pixi.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/opentype.js@1.3.4/dist/opentype.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/vivus@0.4.6/dist/vivus.min.js"></script>
+    <script src="./sketch.js"></script>
+  </body>
+</html>
